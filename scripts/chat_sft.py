@@ -212,7 +212,10 @@ def sft_data_generator_bos_bestfit(split, buffer_size=100):
         nonlocal cursor, epoch
         while len(conv_buffer) < buffer_size:
             conversation = dataset[cursor]
-            ids, mask = tokenizer.render_conversation(conversation)
+            # Ensure every buffered conversation can fit into a training row.
+            # Without this cap, long conversations (> row_capacity) can never be selected
+            # by the best-fit packer, leading to fully padded/all-masked batches.
+            ids, mask = tokenizer.render_conversation(conversation, max_tokens=row_capacity)
             conv_buffer.append((ids, mask))
             cursor += ddp_world_size
             if cursor >= dataset_size:
@@ -431,6 +434,7 @@ while True:
     # evaluate the gradient
     synchronize()
     t0 = time.time()
+    did_backward_this_step = False
     for micro_step in range(grad_accum_steps):
         # Check if this micro-batch has any valid (non-masked) targets
         # In SFT, targets are -1 for "User" portions; loss is only computed on "Assistant" responses
@@ -445,6 +449,7 @@ while True:
                 scaler.scale(loss).backward()
             else:
                 loss.backward()
+            did_backward_this_step = True
         else:
             # Skip this micro-batch: no valid targets, would cause NaN
             # Set train_loss to 0 for logging (this micro-batch contributes nothing)
@@ -468,15 +473,16 @@ while True:
         group["lr"] = group["initial_lr"] * lrm
         if group['kind'] == 'muon':
             group["momentum"] = muon_momentum
-    if scaler is not None:
-        scaler.unscale_(optimizer)
-        if is_ddp_initialized():
-            for v in scaler._found_inf_per_device(optimizer).values():
-                dist.all_reduce(v, op=dist.ReduceOp.MAX)
-        scaler.step(optimizer)
-        scaler.update()
-    else:
-        optimizer.step()
+    if did_backward_this_step:
+        if scaler is not None:
+            scaler.unscale_(optimizer)
+            if is_ddp_initialized():
+                for v in scaler._found_inf_per_device(optimizer).values():
+                    dist.all_reduce(v, op=dist.ReduceOp.MAX)
+            scaler.step(optimizer)
+            scaler.update()
+        else:
+            optimizer.step()
     model.zero_grad(set_to_none=True)
     synchronize()
     t1 = time.time()

@@ -256,7 +256,11 @@ class MuonAdamW(torch.optim.Optimizer):
         red_dim = -1 if shape[-2] >= shape[-1] else -2
 
         # Stack grads and params (NOTE: this assumes all params have the same shape)
-        stacked_grads = torch.stack([p.grad for p in params])
+        # For skipped batches, some grads can be None (e.g. fully masked SFT batch); treat them as zero.
+        stacked_grads = torch.stack([
+            parameter.grad if parameter.grad is not None else torch.zeros_like(parameter)
+            for parameter in params
+        ])
         stacked_params = torch.stack(params)
 
         # Fill all the 0-D tensors with current values
